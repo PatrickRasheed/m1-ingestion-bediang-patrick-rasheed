@@ -29,3 +29,13 @@ Le fichier `.env` ne doit pas être ajouté à Git.
 | `oracle-free-integration` | `SELECT count(*) FROM staging.velib_raw;` | `ORA-00942: table or view "STAGING"."VELIB_RAW" does not exist` |
 
 La capture SQL Developer confirme le résultat `1691` depuis la connexion admin.
+
+## Vérification des identifiants
+
+Requête exécutée depuis `oracle-free-staging` :
+
+```sql
+SELECT count(*) FROM velib_raw WHERE external_id IS NULL;
+```
+
+Résultat : `0`.
