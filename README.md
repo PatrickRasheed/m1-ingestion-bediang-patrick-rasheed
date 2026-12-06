@@ -2,7 +2,7 @@
 
 ## Auteur
 
-Patrick Rasheed Ali
+Bediang Patrick Rasheed
 
 ## API choisie
 
