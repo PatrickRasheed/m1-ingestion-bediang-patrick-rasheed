@@ -19,3 +19,13 @@ python -m ingest.velib
 ```
 
 Le fichier `.env` ne doit pas être ajouté à Git.
+
+## Vérification des frontières des schémas
+
+| Connexion | Requête | Résultat |
+|---|---|---|
+| `oracle-free-staging` | `SELECT count(*) FROM velib_raw;` | `1691` |
+| `oracle-free-admin` | `SELECT count(*) FROM staging.velib_raw;` | `1691` |
+| `oracle-free-integration` | `SELECT count(*) FROM staging.velib_raw;` | `ORA-00942: table or view "STAGING"."VELIB_RAW" does not exist` |
+
+La capture SQL Developer confirme le résultat `1691` depuis la connexion admin.
