@@ -68,6 +68,35 @@ de l’URL sauvegardée et remet le checkpoint au début après la dernière pag
 
 Résultat vérifié : `Ran 6 tests ... OK`.
 
-Pour la démonstration réelle demandée dans le TP, lancer le connecteur, couper le réseau
-pendant une page, puis vérifier le checkpoint avec la requête SQL ci-dessus. Après reconnexion,
-relancer le connecteur et conserver les deux sorties et le total de lignes dans ce README.
+## Démonstration de panne et reprise
+
+Une coupure réseau a été injectée après le commit des deux premières pages. `get_with_retry`
+a fait cinq tentatives et a laissé la dernière erreur remonter. Les deux pages déjà traitées
+étaient commités et le checkpoint indiquait l’URL de la page 3 (`after` et `page=3`).
+
+État relevé dans Oracle avant la reprise :
+
+```text
+pages commités : 2
+ligne(s) dans github_issues_raw : 200
+checkpoint.cursor_value : URL de continuation GitHub, page=3
+```
+
+Sortie après relance depuis ce checkpoint :
+
+```text
+run 1979a96f-e1d3-43eb-ab65-6b93319832be : 10796 insérées, 0 doublons
+```
+
+Après reprise, le résultat de `SELECT count(*) FROM github_issues_raw` était `10996`.
+Le checkpoint était revenu à `GITHUB_START_URL`.
+
+Un run complet supplémentaire sans panne a confirmé l’idempotence :
+
+```text
+run d179edea-eebe-4e72-aafa-6e7c16655d2b : 0 insérées, 10996 doublons
+```
+
+Le total est resté à `10996`. La panne a été simulée en faisant lever
+`requests.ConnectionError` après deux réponses HTTP réelles ; le Wi-Fi n’a pas été coupé
+physiquement.
