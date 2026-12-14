@@ -1,131 +1,73 @@
-# Dépôt ingestion - Vélib'
+# TP 2 - Ingestion paginée GitHub Issues
 
 ## Auteur
 
 Bediang Patrick Rasheed
 
-## API choisie
+## API choisie et pagination
 
-- URL : https://velib-metropole-opendata.smovengo.cloud/opendata/Velib_Metropole/station_status.json
-- Liste : `data.stations`
-- Champ identifiant : `station_id`
+- API : GitHub Issues du dépôt `octocat/Hello-World`
+- URL de départ configurée dans `.env` : `GITHUB_START_URL`
+- La réponse est une liste JSON à la racine.
+- L’identifiant d’un objet est le champ `id`.
+- Pagination : en-tête HTTP `Link`, relation `next`. Le connecteur suit l’URL suivante fournie par GitHub jusqu’à son absence.
+- Le token GitHub se configure dans `GITHUB_TOKEN`. Il est nécessaire pour parcourir toutes les pages si le quota public non authentifié est atteint (l’inspection de cette URL a montré 87 pages).
 
-## Lancement
+## Responsabilités des modules
+
+- `ingest/http.py` : appels HTTP, retry et backoff.
+- `ingest/store.py` : insertion idempotente d’une page dans `github_issues_raw`, puis commit.
+- `ingest/db.py` : connexion Oracle et lecture/mise à jour des checkpoints.
+- `ingest/github_issues.py` : orchestration des modules.
+
+## Configuration et lancement
+
+Copier `.env.example` vers `.env`, puis renseigner `GITHUB_TOKEN` si disponible.
+Les variables de connexion Oracle, le token et l’URL de départ sont lus avec `python-dotenv`.
+`.env` est ignoré par Git.
 
 ```powershell
 python -m pip install -r requirements.txt
-copy .env.example .env
-python -m ingest.velib
+python -m ingest.github_issues
 ```
 
-Le fichier `.env` ne doit pas être ajouté à Git.
+Le dépôt DB doit d’abord appliquer `migrations/002_github_issues_and_checkpoints.sql`
+depuis la connexion `oracle-free-staging`.
 
-## Vérification des frontières des schémas
+## Reprise et checkpoints
 
-| Connexion | Requête | Résultat |
-|---|---|---|
-| `oracle-free-staging` | `SELECT count(*) FROM velib_raw;` | `1691` |
-| `oracle-free-admin` | `SELECT count(*) FROM staging.velib_raw;` | `1691` |
-| `oracle-free-integration` | `SELECT count(*) FROM staging.velib_raw;` | `ORA-00942: table or view "STAGING"."VELIB_RAW" does not exist` |
+Chaque page est commitée dans `github_issues_raw`, puis `checkpoints.cursor_value`
+est mise à jour avec l’URL de la page suivante avant la requête suivante. Après la dernière
+page, le checkpoint est replacé sur `GITHUB_START_URL`.
 
-La capture SQL Developer confirme le résultat `1691` depuis la connexion admin.
-
-## Vérification des identifiants
-
-Requête exécutée depuis `oracle-free-staging` :
+Inspecter le checkpoint depuis `oracle-free-staging` :
 
 ```sql
-SELECT count(*) FROM velib_raw WHERE external_id IS NULL;
+SELECT connector_name, cursor_value, updated_at
+FROM checkpoints;
 ```
 
-Résultat : `0`.
+## Retry
 
-## Vérification de la table
+`get_with_retry` effectue au maximum 5 tentatives avec un timeout, backoff exponentiel
+avec jitter (plafond 60 secondes) et prise en compte de `Retry-After`.
+Les erreurs réseau, HTTP 429 et HTTP 5xx sont réessayées. Les autres 4xx lèvent
+une exception qui inclut le statut et le message de l’API.
 
-Commande exécutée dans `oracle-free-staging` :
+## Vérifications automatisées
 
-```sql
-DESC velib_raw;
+Lancer les tests sans réseau ni Oracle :
+
+```powershell
+python -m unittest discover -s tests -v
 ```
 
-Les 8 colonnes retournées sont : `ID`, `SOURCE`, `ENDPOINT`, `EXTERNAL_ID`,
-`INGESTED_AT`, `RUN_ID`, `PAYLOAD`, `PAYLOAD_HASH`.
+Ils couvrent le retry (429 avec `Retry-After`, erreur 404 non réessayée, panne réseau),
+le commit par page et une reprise simulée : après la panne, la deuxième exécution repart
+de l’URL sauvegardée et remet le checkpoint au début après la dernière page.
 
-La contrainte d'unicité est vérifiée avec :
+Résultat vérifié : `Ran 6 tests ... OK`.
 
-```sql
-SELECT constraint_name, constraint_type
-FROM user_constraints
-WHERE table_name = 'VELIB_RAW'
-  AND constraint_type IN ('P', 'U')
-ORDER BY constraint_type;
-```
-
-Résultat :
-
-```text
-SYS_C008951  P
-UQ_VELIB_RAW U
-```
-
-`P` désigne la clé primaire et `U` la contrainte UNIQUE sur `(source, external_id, payload_hash)`.
-
-## Trois lancements du script
-
-Sorties obtenues avec `python -m ingest.velib` :
-
-```text
-run d290271f-81ef-4822-8066-0bfe9acfedf8 : 1525 insérées, 0 doublons
-run 5fd3f2fb-d171-477b-b2d4-184a022a60cd : 84 insérées, 1441 doublons
-run 871109c2-7679-464f-a8ae-c0492b2cbfcf : 82 insérées, 1443 doublons
-```
-
-Quelques stations ont changé d'état entre les appels. Leur contenu JSON a donc un hash différent,
-ce qui explique les nouvelles insertions lors des deuxième et troisième lancements.
-
-## Résultat du GROUP BY
-
-Requête exécutée dans `oracle-free-staging` :
-
-```sql
-SELECT run_id, count(*) AS lignes, min(ingested_at) AS debut
-FROM velib_raw
-GROUP BY run_id
-ORDER BY debut;
-```
-
-Résultat :
-
-```text
-d290271f-81ef-4822-8066-0bfe9acfedf8 | 1525 | 2026-12-06 20:01:44.747462
-5fd3f2fb-d171-477b-b2d4-184a022a60cd |   84 | 2026-12-06 20:02:34.442555
-871109c2-7679-464f-a8ae-c0492b2cbfcf |   82 | 2026-12-06 20:02:48.313443
-```
-
-## Lecture d'une valeur dans le JSON
-
-Requête exécutée pour le premier lancement :
-
-```sql
-SELECT external_id,
-       json_value(payload, '$.num_bikes_available') AS velos,
-       ingested_at
-FROM velib_raw
-WHERE run_id = 'd290271f-81ef-4822-8066-0bfe9acfedf8'
-FETCH FIRST 10 ROWS ONLY;
-```
-
-Premières lignes du résultat :
-
-```text
-213688169   | 6  | 2026-12-06 20:01:44.747462
-19179944124 | 10 | 2026-12-06 20:01:44.764309
-18795078746 | 6  | 2026-12-06 20:01:44.767358
-36255       | 1  | 2026-12-06 20:01:44.770194
-251039991   | 8  | 2026-12-06 20:01:44.773790
-85002689    | 17 | 2026-12-06 20:01:44.778408
-2515829865  | 11 | 2026-12-06 20:01:44.781464
-516709288   | 0  | 2026-12-06 20:01:44.784299
-37874517   | 11 | 2026-12-06 20:01:44.787437
-210565680  | 16 | 2026-12-06 20:01:44.795302
-```
+Pour la démonstration réelle demandée dans le TP, lancer le connecteur, couper le réseau
+pendant une page, puis vérifier le checkpoint avec la requête SQL ci-dessus. Après reconnexion,
+relancer le connecteur et conserver les deux sorties et le total de lignes dans ce README.
