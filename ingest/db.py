@@ -59,3 +59,56 @@ def set_checkpoint(cursor_value: str, connector_name: str = CONNECTOR_NAME) -> N
         raise
     finally:
         connection.close()
+
+
+def start_run(run_id: str, source: str) -> None:
+    connection = connect()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                MERGE INTO staging.runs target
+                USING (SELECT :1 AS run_id, :2 AS source FROM dual) source_row
+                ON (target.run_id = source_row.run_id)
+                WHEN NOT MATCHED THEN
+                    INSERT (run_id, source)
+                    VALUES (source_row.run_id, source_row.source)
+                """,
+                [run_id, source],
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def finish_run(
+    run_id: str,
+    lues: int,
+    inserees: int,
+    doublons: int,
+    rejetees: int,
+) -> None:
+    connection = connect()
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE staging.runs
+                   SET lues = :1,
+                       inserees = :2,
+                       doublons = :3,
+                       rejetees = :4,
+                       finished_at = SYSTIMESTAMP
+                 WHERE run_id = :5
+                """,
+                [lues, inserees, doublons, rejetees, run_id],
+            )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
