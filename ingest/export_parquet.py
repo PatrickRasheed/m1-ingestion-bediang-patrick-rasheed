@@ -8,11 +8,13 @@ import boto3
 import oracledb
 import pyarrow as pa
 import pyarrow.parquet as pq
+from dotenv import load_dotenv
 
 from ingest.db import connect
 
 
 def export_commandes(day: date | None = None) -> str:
+    load_dotenv()
     day = day or date.today()
     run_id = str(uuid.uuid4())
 

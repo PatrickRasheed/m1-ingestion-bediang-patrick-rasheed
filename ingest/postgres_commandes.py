@@ -1,5 +1,6 @@
 import os
 import uuid
+from datetime import datetime
 
 from dotenv import load_dotenv
 import psycopg
@@ -24,6 +25,61 @@ def connect_postgres():
         user=os.environ["PG_USER"],
         password=os.getenv("PG_PASSWORD", ""),
     )
+
+
+def fetch_between(start: datetime, end: datetime) -> list[dict]:
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("start et end doivent inclure un fuseau horaire")
+    if start >= end:
+        raise ValueError("start doit précéder end")
+
+    rows_out = []
+    last_updated_at = None
+    last_id = None
+
+    with connect_postgres() as connection:
+        with connection.cursor() as cursor:
+            while True:
+                if last_updated_at is None:
+                    cursor.execute(
+                        """
+                        SELECT id, client_id, status, amount, updated_at
+                        FROM commandes
+                        WHERE updated_at >= %s AND updated_at < %s
+                        ORDER BY updated_at, id
+                        LIMIT 500
+                        """,
+                        [start, end],
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT id, client_id, status, amount, updated_at
+                        FROM commandes
+                        WHERE updated_at >= %s AND updated_at < %s
+                          AND (updated_at, id) > (%s, %s)
+                        ORDER BY updated_at, id
+                        LIMIT 500
+                        """,
+                        [start, end, last_updated_at, last_id],
+                    )
+                rows = cursor.fetchall()
+                if not rows:
+                    break
+
+                rows_out.extend(
+                    {
+                        "id": row[0],
+                        "client_id": row[1],
+                        "status": row[2],
+                        "amount": str(row[3]) if row[3] is not None else None,
+                        "updated_at": row[4].isoformat(timespec="microseconds"),
+                    }
+                    for row in rows
+                )
+                last_id, last_updated_at = rows[-1][0], rows[-1][4]
+
+    return rows_out
 
 
 def run() -> tuple[int, int, int, int]:
@@ -62,7 +118,7 @@ def run() -> tuple[int, int, int, int]:
                         "client_id": row[1],
                         "status": row[2],
                         "amount": str(row[3]) if row[3] is not None else None,
-                        "updated_at": row[4].isoformat(),
+                        "updated_at": row[4].isoformat(timespec="microseconds"),
                     }
                     for row in rows
                 ]

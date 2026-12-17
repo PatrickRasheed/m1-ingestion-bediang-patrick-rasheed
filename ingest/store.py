@@ -1,6 +1,7 @@
 import hashlib
 import json
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 import oracledb
 
@@ -8,6 +9,21 @@ from ingest.db import connect
 
 
 SOURCE = "github_issues"
+
+
+def _parse_commande_updated_at(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        timestamp = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(timestamp)
+        except ValueError:
+            return None
+    else:
+        return None
+
+    return parsed if parsed.utcoffset() is not None else None
 
 
 def store_page(
@@ -66,55 +82,69 @@ def validate_commande(row: dict) -> list[str]:
     if statut not in {"nouvelle", "payee", "expediee", "livree", "annulee"}:
         reasons.append("status hors liste autorisee")
     try:
-        montant_value = float(montant)
-        if montant_value < 0:
+        if isinstance(montant, bool):
+            raise InvalidOperation
+        montant_value = Decimal(str(montant))
+        if not montant_value.is_finite() or montant_value <= 0:
             reasons.append("amount doit etre positif")
-    except (TypeError, ValueError):
+    except (InvalidOperation, TypeError, ValueError):
         reasons.append("amount doit etre numerique")
-    if not isinstance(updated_at, (str, datetime)):
-        reasons.append("updated_at doit etre une date")
+    if _parse_commande_updated_at(updated_at) is None:
+        reasons.append("updated_at doit etre une date ISO avec fuseau horaire")
 
     return reasons
 
 
-def store_commandes(rows: list[dict], run_id: str) -> tuple[int, int, int]:
+def partition_commandes(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    valid_rows = []
+    rejected_rows = []
+    for row in rows:
+        reasons = validate_commande(row)
+        if reasons:
+            rejected_rows.append({"row": row, "reason": "; ".join(reasons)})
+        else:
+            valid_rows.append(row)
+    return valid_rows, rejected_rows
+
+
+def store_prevalidated_commandes(
+    valid_rows: list[dict],
+    rejected_rows: list[dict],
+    run_id: str,
+) -> tuple[int, int, int]:
     connection = connect()
     inserted = 0
     duplicates = 0
-    rejected = 0
 
     try:
         with connection.cursor() as cursor:
-            for row in rows:
+            for rejected in rejected_rows:
+                row = rejected["row"]
+                payload = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+                cursor.execute(
+                    """
+                    INSERT INTO staging.commandes_rejets (
+                        run_id, commande_id, payload, reason
+                    ) VALUES (:1, :2, :3, :4)
+                    """,
+                    [run_id, str(row.get("id", "")), payload, rejected["reason"]],
+                )
+
+            for row in valid_rows:
                 payload = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
                 payload_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-                reasons = validate_commande(row)
-
-                if reasons:
-                    cursor.execute(
-                        """
-                        INSERT INTO staging.commandes_rejets (
-                            run_id, commande_id, payload, reason
-                        ) VALUES (:1, :2, :3, :4)
-                        """,
-                        [run_id, str(row.get("id", "")), payload, "; ".join(reasons)],
-                    )
-                    rejected += 1
-                    continue
-
                 try:
+                    updated_at = _parse_commande_updated_at(row["updated_at"])
                     cursor.execute(
                         """
                         INSERT INTO staging.commandes_raw (
                             commande_id, payload, updated_at, run_id, payload_hash
-                        ) VALUES (:1, :2,
-                                  TO_TIMESTAMP_TZ(:3, 'YYYY-MM-DD HH24:MI:SS TZH:TZM'),
-                                  :4, :5)
+                        ) VALUES (:1, :2, :3, :4, :5)
                         """,
                         [
                             int(row["id"]),
                             payload,
-                            str(row["updated_at"]),
+                            updated_at,
                             run_id,
                             payload_hash,
                         ],
@@ -132,4 +162,9 @@ def store_commandes(rows: list[dict], run_id: str) -> tuple[int, int, int]:
     finally:
         connection.close()
 
-    return inserted, duplicates, rejected
+    return inserted, duplicates, len(rejected_rows)
+
+
+def store_commandes(rows: list[dict], run_id: str) -> tuple[int, int, int]:
+    valid_rows, rejected_rows = partition_commandes(rows)
+    return store_prevalidated_commandes(valid_rows, rejected_rows, run_id)

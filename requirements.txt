@@ -5,3 +5,4 @@ psycopg[binary]
 pyarrow
 boto3
 pytest
+pandas
