@@ -62,6 +62,71 @@ Lancer les tests sans réseau ni Oracle :
 python -m unittest discover -s tests -v
 ```
 
+## TP 2 - extraction PostgreSQL et export Parquet
+
+Installer les dépendances supplémentaires :
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+Configurer les variables PostgreSQL et MinIO dans `.env`, puis appliquer les
+migrations 003 et 004 du dépôt DB.
+
+```powershell
+python -m ingest.postgres_commandes
+python -m ingest.export_parquet
+python -m pytest -q
+```
+
+Le connecteur PostgreSQL utilise :
+
+- le watermark `updated_at > :watermark` ;
+- l’ordre `updated_at, id` ;
+- des lots de 500 lignes ;
+- un commit Oracle après chaque lot ;
+- le checkpoint `pg_commandes` mis à jour avec le dernier `updated_at`.
+
+Résultats attendus à documenter après les démonstrations réelles :
+
+```text
+premier run : 2000 lues, 2000 insérées
+second run immédiat : 0 lue, 0 insérée
+après simulate_activity() : 25 lues, 25 insérées
+```
+
+Une suppression PostgreSQL n’ajoute aucune ligne dans `staging.commandes_raw`,
+car seule l’extraction incrémentale envoie les lignes présentes dans la table
+source. Il faudrait un journal CDC ou une table de tombstones avec
+`deleted_at`/`deleted`, puis propager l’absence à l’intégration et au mart.
+
+## TP 3 - staging, intégration et mart
+
+Clé métier : `commandes.id`, stockée comme `commande_id` dans
+`integration.commandes`. Une commande existe une seule fois dans
+`integration`; sa dernière version est sélectionnée par `updated_at`.
+
+Question métier : combien de commandes livrées sont présentes par jour, et
+quel montant total ont-elles représenté ?
+
+Lancer les transformations dans l’ordre :
+
+```sql
+@sql/transform_commandes_integration.sql
+@sql/transform_commandes_mart.sql
+```
+
+Les deux scripts utilisent des MERGE idempotents : un second lancement ne
+modifie pas une ligne déjà conforme.
+
+Quatre règles qualité sont appliquées avant l’entrée en staging :
+
+1. `id` entier positif ;
+2. `client_id` entier positif ;
+3. `status` dans la liste autorisée ;
+4. `amount` numérique positif.
+`updated_at` doit aussi être présent comme date.
+
 Ils couvrent le retry (429 avec `Retry-After`, erreur 404 non réessayée, panne réseau),
 le commit par page et une reprise simulée : après la panne, la deuxième exécution repart
 de l’URL sauvegardée et remet le checkpoint au début après la dernière page.
